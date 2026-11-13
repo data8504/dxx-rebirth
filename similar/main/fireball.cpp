@@ -300,8 +300,6 @@ void connected_segment_raw_distances::builder::visit_segment(const vcsegidx_t cu
 			-- count_segments_at_depth[d];
 	}
 	biased_depth = get_biased_distance_from_distance(current_depth);
-	if (current_depth >= max_depth)
-		return;
 	const shared_segment &seg{*vcsegptr(current_segment_idx)};
 	if (seg.special == segment_special::controlcen)
 	{
@@ -332,6 +330,11 @@ void connected_segment_raw_distances::builder::visit_segment(const vcsegidx_t cu
 	 */
 	if (count_segments_at_depth.valid_index(current_depth))
 		++ count_segments_at_depth[current_depth];
+	/* Count the boundary segment too, so that it can be selected or
+	 * its count decremented if a shorter path is found later.
+	 */
+	if (current_depth >= max_depth)
+		return;
 	for (const auto &&[child_segnum, side] : zip(seg.children, seg.sides))
 	{
 		if (!IS_CHILD(child_segnum))
