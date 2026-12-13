@@ -1192,6 +1192,10 @@ static void build_object_lists(const render_view &view, object_array &Objects, f
 					continue;
 				if (obj->flags & OF_ATTACHED)
 					continue;		//ignore this object
+#if DXX_BUILD_DESCENT == 2
+			if (newdemo_is_camera_effect_hidden(obj))
+				continue;
+#endif
 
 				auto new_segnum = segnum;
 				list_pos = nn;
