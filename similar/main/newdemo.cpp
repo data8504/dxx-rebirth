@@ -23,10 +23,12 @@ COPYRIGHT 1993-1999 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
  *
  */
 
+#include <algorithm>
 #include <bitset>
 #include <cstdlib>
 #include <ctime>
 #include <limits>
+#include <optional>
 #include <stdio.h>
 #include <stdarg.h>
 #include <errno.h>
@@ -3783,32 +3785,76 @@ static window_event_result newdemo_back_frames(int frames)
 	return window_event_result::handled;
 }
 
-/*
- *  routine to interpolate the viewer position.  the current position is
- *  stored in the Viewer object.  Save this position, and read the next
- *  frame to get all objects read in.  Calculate the delta playback and
- *  the delta recording frame times between the two frames, then intepolate
- *  the viewers position accordingly.  nd_recorded_time is the time that it
- *  took the recording to render the frame that we are currently looking
- *  at.
-*/
-
-static window_event_result interpolate_frame(fix d_play, fix d_recorded)
+struct demo_object_pose
 {
-	auto &Objects = LevelUniqueObjectState.Objects;
-	auto &vmobjptr = Objects.vmptr;
-	fix factor;
+	object_signature_t signature;
+	vms_vector pos;
+	vms_matrix orient;
+};
+
+static bool demo_object_has_pose(const object_base &obj)
+{
+	return obj.type != object_type::OBJ_NONE && (obj.render_type != render_type::RT_NONE || obj.type == object_type::OBJ_CAMERA);
+}
+
+static auto snapshot_demo_object_poses(const object_array &objects)
+{
+	std::vector<std::optional<demo_object_pose>> poses;
+	poses.reserve(objects.get_count());
+	for (const auto &obj : partial_const_range(objects, objects.get_count()))
+	{
+		if (demo_object_has_pose(obj))
+			poses.emplace_back(demo_object_pose{obj.signature, obj.pos, obj.orient});
+		else
+			poses.emplace_back(std::nullopt);
+	}
+	return poses;
+}
+
+static void interpolate_demo_object_pose(object_base &pose, const object &next, const fix factor)
+{
+	// These render types do not use an orientation matrix.
+	const auto render = pose.render_type;
+	if (render != render_type::RT_LASER && render != render_type::RT_FIREBALL && render != render_type::RT_POWERUP)
+	{
+		auto forward = vm_vec_scale_add(vm_vec_copy_scale(pose.orient.fvec, F1_0 - factor), next.orient.fvec, factor);
+		if (vm_vec_normalize_quick(forward) > F1_0 / 256)
+		{
+			auto right = vm_vec_scale_add(vm_vec_copy_scale(pose.orient.rvec, F1_0 - factor), next.orient.rvec, factor);
+			vm_vec_normalize_quick(right);
+			reconstruct_at(pose.orient, vm_vector_to_matrix_r, forward, right);
+		}
+	}
+	pose.pos = vm_vec_scale_add(pose.pos, vm_vec_build_sub(next.pos, pose.pos), factor);
+}
+
+static window_event_result interpolate_frame(const fix d_play, const fix d_recorded)
+{
+	auto &object_state = LevelUniqueObjectState;
+	auto &Objects = object_state.Objects;
 	static fix InterpolStep = fl2f(.01);
 
 	if (nd_playback_v_framecount < 1)
 		return window_event_result::ignored;
 
-	factor = fixdiv(d_play, d_recorded);
-	if (factor > F1_0)
-		factor = F1_0;
-
-	const auto num_cur_objs = Objects.get_count();
-	std::vector<object> cur_objs(Objects.begin(), Objects.begin() + num_cur_objs);
+	const auto factor = std::min<fix>(fixdiv(d_play, d_recorded), F1_0);
+	// A paused read skips event-created objects and segment linking. Save
+	// the presented frame's data so the speculative read can be undone.
+	struct demo_frame_object_snapshot
+	{
+		object_base fields;
+		object::control_info control;
+	};
+	std::vector<demo_frame_object_snapshot> frame;
+	frame.reserve(Objects.get_count());
+	for (const auto &obj : partial_const_range(Objects, Objects.get_count()))
+		frame.push_back({obj, obj.ctype});
+	const auto num_objects = object_state.num_objects;
+	const auto free_obj_list = object_state.free_obj_list;
+	const auto debris_object_count = object_state.Debris_object_count;
+#if DXX_BUILD_DESCENT == 2
+	const auto hidden_camera_effects = nd_playback_hidden_camera_effects;
+#endif
 
 	Newdemo_vcr_state = ND_STATE_PAUSED;
 	if (newdemo_read_frame_information(0) == -1) {
@@ -3817,81 +3863,52 @@ static window_event_result interpolate_frame(fix d_play, fix d_recorded)
 	}
 
 	InterpolStep -= FrameTime;
-
-	// This interpolating looks just more crappy on high FPS, so let's not even waste performance on it.
+	// Limit interpolation at high frame rates.
 	if (InterpolStep <= 0)
 	{
-		range_for (auto &i, partial_range(cur_objs, num_cur_objs)) {
-			for (auto &obj : vmobjptr)
-			{
-				if (i.signature == obj.signature)
-				{
-					const auto rtype = i.render_type;
-					fix delta_x, delta_y, delta_z;
-
-					//  Extract the angles from the object orientation matrix.
-					//  Some of this code taken from ai_turn_towards_vector
-					//  Don't do the interpolation on certain render types which don't use an orientation matrix
-
-					if (!(rtype == render_type::RT_LASER || rtype == render_type::RT_FIREBALL || rtype == render_type::RT_POWERUP))
-					{
-						vms_vector  fvec1, fvec2, rvec1, rvec2;
-
-						fvec1 = i.orient.fvec;
-						vm_vec_scale(fvec1, F1_0-factor);
-						fvec2 = obj.orient.fvec;
-						vm_vec_scale(fvec2, factor);
-						vm_vec_add2(fvec1, fvec2);
-						const auto mag1 = vm_vec_normalize_quick(fvec1);
-						if (mag1 > F1_0/256) {
-							rvec1 = i.orient.rvec;
-							vm_vec_scale(rvec1, F1_0-factor);
-							rvec2 = obj.orient.rvec;
-							vm_vec_scale(rvec2, factor);
-							vm_vec_add2(rvec1, rvec2);
-							vm_vec_normalize_quick(rvec1); // Note: Doesn't matter if this is null, if null, vm_vector_to_matrix will just use fvec1
-							reconstruct_at(i.orient, vm_vector_to_matrix_r, fvec1, rvec1);
-						}
-					}
-
-					// Interpolate the object position.  This is just straight linear
-					// interpolation.
-
-					delta_x = obj.pos.x - i.pos.x;
-					delta_y = obj.pos.y - i.pos.y;
-					delta_z = obj.pos.z - i.pos.z;
-
-					delta_x = fixmul(delta_x, factor);
-					delta_y = fixmul(delta_y, factor);
-					delta_z = fixmul(delta_z, factor);
-
-					i.pos.x += delta_x;
-					i.pos.y += delta_y;
-					i.pos.z += delta_z;
-				}
-			}
+		const auto next_objects = partial_const_range(Objects, Objects.get_count());
+		for (auto &saved : frame)
+		{
+			auto &pose = saved.fields;
+			if (!demo_object_has_pose(pose))
+				continue;
+			// One object can be recorded more than once (for example, as
+			// both a morph and a render record). Blend toward its first pose.
+			const auto next = std::ranges::find_if(next_objects, [&](const auto &obj) {
+				return demo_object_has_pose(obj) && obj.signature == pose.signature;
+			});
+			if (next != next_objects.end())
+				interpolate_demo_object_pose(pose, *next, factor);
 		}
 		InterpolStep = fl2f(.01);
 	}
 
-	// get back to original position in the demo file.  Reread the current
-	// frame information again to reset all of the object stuff not covered
-	// with Highest_object_index and the object array (previously rendered
-	// objects, etc....)
-
-	auto result = newdemo_back_frames(1);
-	result = std::max(newdemo_back_frames(1), result);
+	// Return to the current frame in the demo stream.
+	if (newdemo_back_frames(2) == window_event_result::close)
+		return window_event_result::close;
 	if (newdemo_read_frame_information(0) == -1)
 	{
 		newdemo_stop_playback();
-		result =  window_event_result::close;
+		return window_event_result::close;
 	}
 	Newdemo_vcr_state = ND_STATE_PLAYBACK;
 
-	std::copy(cur_objs.begin(), cur_objs.begin() + num_cur_objs, Objects.begin());
-	Objects.set_count(num_cur_objs);
+	Objects.set_count(frame.size());
+	object_state.num_objects = num_objects;
+	object_state.free_obj_list = free_obj_list;
+	object_state.Debris_object_count = debris_object_count;
+#if DXX_BUILD_DESCENT == 2
+	nd_playback_hidden_camera_effects = hidden_camera_effects;
+#endif
+	auto saved = frame.begin();
+	for (auto &obj : Objects.vmptr)
+	{
+		static_cast<object_base &>(obj) = saved->fields;
+		obj.ctype = saved->control;
+		++saved;
+	}
 
-	return result;
+	return window_event_result::handled;
 }
 
 window_event_result newdemo_playback_one_frame()
@@ -4026,10 +4043,7 @@ window_event_result newdemo_playback_one_frame()
 				d_recorded = nd_recorded_total - nd_playback_total;
 
 				while (nd_recorded_total - nd_playback_total < FrameTime) {
-					unsigned num_objs;
-
-					num_objs = Highest_object_index;
-					std::vector<object> cur_objs(Objects.begin(), Objects.begin() + num_objs + 1);
+					const auto poses = snapshot_demo_object_poses(Objects);
 
 					const int level = Current_level_num;
 					if (newdemo_read_frame_information(0) == -1) {
@@ -4045,20 +4059,19 @@ window_event_result newdemo_playback_one_frame()
 						break;
 					}
 
-					//  for each new object in the frame just read in, determine if there is
-					//  a corresponding object that we have been interpolating.  If so, then
-					//  copy that interpolated object to the new Objects array so that the
-					//  interpolated position and orientation can be preserved.
-
-					range_for (auto &i, partial_const_range(cur_objs, 1 + num_objs)) {
-						for (auto &obj : vmobjptr)
+					// Preserve the previous pose for each matching record in
+					// the new frame, irrespective of its new slot.
+					for (auto &obj : vmobjptr)
+					{
+						if (!demo_object_has_pose(obj))
+							continue;
+						const auto pose = std::ranges::find_if(poses, [&](const auto &saved) {
+							return saved && saved->signature == obj.signature;
+						});
+						if (pose != poses.end())
 						{
-							if (i.signature == obj.signature)
-							{
-								obj.orient = i.orient;
-								obj.pos = i.pos;
-								break;
-							}
+							obj.pos = (*pose)->pos;
+							obj.orient = (*pose)->orient;
 						}
 					}
 					d_recorded += nd_recorded_time;
