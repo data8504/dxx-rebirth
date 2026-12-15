@@ -2183,17 +2183,23 @@ help:assume compiler supports __attribute__((format_arg))
 		self._check_macro(context,macro_name=macro_name,macro_value=macro_value,test="""
 char*a(char*)dxx_compiler_attribute_format_arg(1);
 """, msg='for function __attribute__((format_arg))')
+	implicit_tests.append(_implicit_test.RecordedTest('check_attribute_format_gnu_printf', "assume compiler supports the gnu_printf format dialect"))
 	@_custom_test
 	def check_attribute_format_printf(self,context):
 		"""
-help:assume compiler supports __attribute__((format(printf)))
+help:assume compiler supports a printf format attribute
 """
 		macro_name = 'dxx_compiler_attribute_format_printf(A,B)'
-		macro_value = '__attribute__((format(gnu_printf,A,B)))'
-		self._check_macro(context,macro_name=macro_name,macro_value=macro_value,test="""
+		test = """
 int a(char*,...)dxx_compiler_attribute_format_printf(1,2);
 int b(char*)dxx_compiler_attribute_format_printf(1,0);
-""", msg='for function __attribute__((format(printf)))')
+"""
+		gnu_printf = '__attribute__((format(gnu_printf,A,B)))'
+		if self.Compile(context, text=f'\n#define {macro_name} {gnu_printf}\n{test}\n', msg='for the gnu_printf format dialect', calling_function='attribute_format_gnu_printf'):
+			macro_value = gnu_printf
+		else:
+			macro_value = '__attribute__((format(printf,A,B)))'
+		self._check_macro(context, macro_name=macro_name, macro_value=macro_value, test=test, msg=f'for function {macro_value}')
 	@GuardedCollector(_custom_test, lambda user_settings: user_settings.memdebug)
 	def check_attribute_malloc(self,context):
 		"""
